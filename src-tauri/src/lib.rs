@@ -157,6 +157,57 @@ fn extract_event_data(event_xml: &str) -> Option<String> {
     }
 }
 
+fn extract_user_data(event_xml: &str) -> Option<String> {
+    let block = extract_tag(event_xml, "UserData")?;
+    let mut parts = Vec::new();
+    let mut cursor = block;
+
+    while let Some(open_pos) = cursor.find('<') {
+        let rest = &cursor[open_pos + 1..];
+        let Some(gt_rel) = rest.find('>') else {
+            break;
+        };
+        let tag_header = rest[..gt_rel].trim();
+        cursor = &rest[gt_rel + 1..];
+
+        if tag_header.is_empty()
+            || tag_header.starts_with('/')
+            || tag_header.starts_with('!')
+            || tag_header.starts_with('?')
+            || tag_header.ends_with('/')
+        {
+            continue;
+        }
+
+        let tag_name = tag_header
+            .split(|c: char| c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        if tag_name.is_empty() {
+            continue;
+        }
+
+        let close_tag = format!("</{}>", tag_name);
+        if let Some(close_pos) = cursor.find(&close_tag) {
+            let inner = &cursor[..close_pos];
+            if !inner.contains('<') {
+                let val = unescape_xml(inner.trim());
+                if !val.is_empty() {
+                    let clean_name = tag_name.rsplit(':').next().unwrap_or(tag_name);
+                    parts.push(format!("{}: {}", clean_name, val));
+                }
+                cursor = &cursor[close_pos + close_tag.len()..];
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
 fn parse_events_xml(raw: &str) -> Vec<LogEntry> {
     let mut entries = Vec::new();
     let mut cursor = raw;
@@ -189,12 +240,13 @@ fn parse_events_xml(raw: &str) -> Vec<LogEntry> {
 
         let provider = extract_attr(event_xml, "Provider", "Name")
             .map(unescape_xml)
-            .unwrap_or_else(|| "\u{041D}еизвестно".to_string());
+            .unwrap_or_else(|| "Неизвестно".to_string());
 
         let message = extract_tag(event_xml, "Message")
             .map(|m| unescape_xml(m.trim()))
             .filter(|m| !m.is_empty())
-            .or_else(|| extract_event_data(event_xml));
+            .or_else(|| extract_event_data(event_xml))
+            .or_else(|| extract_user_data(event_xml));
 
         entries.push(LogEntry {
             record_id,
@@ -213,28 +265,46 @@ fn parse_events_xml(raw: &str) -> Vec<LogEntry> {
 fn validate_target(log_name: &str) -> Result<bool, String> {
     let trimmed = log_name.trim();
     if trimmed.is_empty() {
-        return Err("\u{0418}мя журнала не может быть пустым".to_string());
+        return Err("Имя журнала не может быть пустым".to_string());
     }
     if trimmed.to_lowercase().ends_with(".evtx") {
         if !Path::new(trimmed).is_file() {
-            return Err(format!("\u{0424}айл не найден: {}", trimmed));
+            return Err(format!("Файл не найден: {}", trimmed));
         }
         return Ok(true);
     }
-    let valid = !trimmed.starts_with('/') && trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | ' ' | '.'));
+    let valid = !trimmed.starts_with('/')
+        && !trimmed.starts_with('-')
+        && !trimmed.contains("..")
+        && trimmed.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '-' | '_' | '/' | ' ' | '.' | '+' | '(' | ')' | '$' | '&')
+        });
     if !valid {
-        return Err("\u{041D}едопустимое имя журнала".to_string());
+        return Err("Недопустимое имя журнала".to_string());
     }
     Ok(false)
 }
 
-fn run_wevtutil(target: &str, is_file: bool, limit: usize, format: &str) -> Result<Output, String> {
+fn run_wevtutil(
+    target: &str,
+    is_file: bool,
+    limit: usize,
+    since_hours: Option<u64>,
+    format: &str,
+) -> Result<Output, String> {
     let mut cmd = Command::new("wevtutil");
     cmd.arg("qe").arg(target);
     if is_file {
         cmd.arg("/lf:true");
+    }
+    if let Some(hours) = since_hours {
+        let clamped = hours.clamp(1, 8760);
+        let ms = clamped.saturating_mul(3_600_000);
+        cmd.arg(format!(
+            "/q:*[System[TimeCreated[timediff(@SystemTime) <= {}]]]",
+            ms
+        ));
     }
     cmd.arg(format!("/c:{}", limit))
         .arg("/rd:true")
@@ -245,22 +315,29 @@ fn run_wevtutil(target: &str, is_file: bool, limit: usize, format: &str) -> Resu
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     cmd.output()
-        .map_err(|e| format!("\u{041D}е удалось запустить wevtutil: {}", e))
+        .map_err(|e| format!("Не удалось запустить wevtutil: {}", e))
 }
 
 #[tauri::command]
-async fn load_logs(log_name: String, limit: usize) -> Result<Vec<LogEntry>, String> {
+async fn load_logs(
+    log_name: String,
+    limit: usize,
+    since_hours: Option<u64>,
+) -> Result<Vec<LogEntry>, String> {
     let clamped_limit = limit.clamp(1, 2000);
     let trimmed = log_name.trim().to_string();
     let is_file = validate_target(&trimmed)?;
 
     tauri::async_runtime::spawn_blocking(move || {
-        let output = run_wevtutil(&trimmed, is_file, clamped_limit, "RenderedXml")?;
+        let output = run_wevtutil(&trimmed, is_file, clamped_limit, since_hours, "RenderedXml")?;
         let stdout = decode_windows_bytes(&output.stdout);
         let stderr = decode_windows_bytes(&output.stderr).trim().to_string();
         let entries = parse_events_xml(&stdout);
 
-        let trailing = stdout.rfind("</Event>").map(|i| &stdout[i + "</Event>".len()..]).unwrap_or(&stdout);
+        let trailing = stdout
+            .rfind("</Event>")
+            .map(|i| &stdout[i + "</Event>".len()..])
+            .unwrap_or(&stdout);
         let render_error = trailing.contains("Failed to render")
             || stderr.contains("Failed to render")
             || (output.status.success() && entries.is_empty() && !stdout.trim().is_empty());
@@ -271,11 +348,11 @@ async fn load_logs(log_name: String, limit: usize) -> Result<Vec<LogEntry>, Stri
 
         let access_denied = {
             let low = stderr.to_lowercase();
-            low.contains("\u{043E}тказано в доступе") || low.contains("access is denied")
+            low.contains("отказано в доступе") || low.contains("access is denied")
         };
 
         if render_error || (!output.status.success() && !access_denied && is_file) {
-            let fallback = run_wevtutil(&trimmed, is_file, clamped_limit, "xml")?;
+            let fallback = run_wevtutil(&trimmed, is_file, clamped_limit, since_hours, "xml")?;
             if fallback.status.success() {
                 let fb_stdout = decode_windows_bytes(&fallback.stdout);
                 let fb_entries = parse_events_xml(&fb_stdout);
@@ -287,7 +364,7 @@ async fn load_logs(log_name: String, limit: usize) -> Result<Vec<LogEntry>, Stri
 
         if !output.status.success() {
             return Err(if stderr.is_empty() {
-                "\u{041E}шибка чтения журнала (возможно, требуются права администратора)".to_string()
+                "Ошибка чтения журнала (возможно, требуются права администратора)".to_string()
             } else {
                 stderr
             });
@@ -296,20 +373,57 @@ async fn load_logs(log_name: String, limit: usize) -> Result<Vec<LogEntry>, Stri
         Err(stdout.trim().to_string())
     })
     .await
-    .map_err(|e| format!("\u{041E}шибка фонового потока: {}", e))?
+    .map_err(|e| format!("Ошибка фонового потока: {}", e))?
+}
+
+#[tauri::command]
+async fn list_channels() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut cmd = Command::new("wevtutil");
+        cmd.arg("el");
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Не удалось получить список журналов: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = decode_windows_bytes(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "Ошибка получения списка каналов Windows".to_string()
+            } else {
+                stderr
+            });
+        }
+
+        let stdout = decode_windows_bytes(&output.stdout);
+        let mut channels: Vec<String> = stdout
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('/') && !l.starts_with('-'))
+            .map(|l| l.to_string())
+            .collect();
+        channels.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        channels.dedup();
+        Ok(channels)
+    })
+    .await
+    .map_err(|e| format!("Ошибка фонового потока: {}", e))?
 }
 
 #[tauri::command]
 async fn pick_evtx_file() -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(|| {
         rfd::FileDialog::new()
-            .set_title("\u{041E}ткрыть файл журнала (.evtx)")
-            .add_filter("\u{0416}урналы событий Windows", &["evtx"])
+            .set_title("Открыть файл журнала (.evtx)")
+            .add_filter("Журналы событий Windows", &["evtx"])
             .pick_file()
             .map(|p| p.to_string_lossy().into_owned())
     })
     .await
-    .map_err(|e| format!("\u{041E}шибка фонового потока: {}", e))
+    .map_err(|e| format!("Ошибка фонового потока: {}", e))
 }
 
 #[tauri::command]
@@ -317,7 +431,7 @@ async fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
         let exe = std::env::current_exe()
-            .map_err(|e| format!("\u{041D}е удалось определить путь к приложению: {}", e))?;
+            .map_err(|e| format!("Не удалось определить путь к приложению: {}", e))?;
 
         let status = tauri::async_runtime::spawn_blocking(move || {
             Command::new("powershell")
@@ -332,13 +446,13 @@ async fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
                 .env("EVENT_RADAR_EXE", exe)
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
-                .map_err(|e| format!("\u{041D}е удалось перезапустить с правами администратора: {}", e))
+                .map_err(|e| format!("Не удалось перезапустить с правами администратора: {}", e))
         })
         .await
-        .map_err(|e| format!("\u{041E}шибка фонового потока: {}", e))??;
+        .map_err(|e| format!("Ошибка фонового потока: {}", e))??;
 
         if !status.success() {
-            return Err("\u{0417}апрос прав администратора отменён".to_string());
+            return Err("Запрос прав администратора отменён".to_string());
         }
 
         app.exit(0);
@@ -347,7 +461,7 @@ async fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let _ = app;
-        Err("\u{041F}ерезапуск от администратора доступен только на Windows".to_string())
+        Err("Перезапуск от администратора доступен только на Windows".to_string())
     }
 }
 
@@ -355,7 +469,12 @@ async fn restart_as_admin(app: tauri::AppHandle) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![load_logs, pick_evtx_file, restart_as_admin])
+        .invoke_handler(tauri::generate_handler![
+            load_logs,
+            list_channels,
+            pick_evtx_file,
+            restart_as_admin
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
