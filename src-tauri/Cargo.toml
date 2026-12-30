@@ -1,6 +1,6 @@
 [package]
 name = "event-radar"
-version = "0.1.0"
+version = "0.4.1"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -15,12 +15,12 @@ name = "event_radar_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "0.4.1", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "0.4.1", features = [] }
 tauri-plugin-opener = "2"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "0.4.1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.18.0"
 
