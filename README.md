@@ -1,7 +1,28 @@
-# Tauri + React + Typescript
+# Event Radar
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+Лёгкий просмотрщик журналов событий Windows (`.evtx` и системные каналы) на **Tauri** (Rust + React + TypeScript).
 
-## Recommended IDE Setup
+## Возможности
+- **Системные каналы и `.evtx`:** быстрое чтение журналов `Система`, `Приложения` и `Безопасность`, открытие локальных `.evtx`-файлов (включая drag-and-drop) и безопасный фолбэк `/f:xml` при ошибках рендера.
+- **Живой поиск и фильтры:** мгновенный поиск по коду, источнику и тексту, фильтрация по уровню, шкала распределения и навигация с клавиатуры.
+- **Инспектор событий:** подробное описание, исходный XML, копирование в один клик и подсказки-диагнозы для популярных Event ID.
+- **Режим «Скрытие»:** маскировка токенов (включая `Bearer` / JWT и значения в кавычках), паролей, IPv4/IPv6, `SID`, имён хостов/пользователей и путей `C:\Users\...`.
+- **«Сводка» в Markdown:** быстрая выгрузка отчёта с учётом активного режима скрытия.
+- **Авто-обновление и UAC:** фоновый опрос (`Авто`) с автоотключением при отказе доступа и кнопка перезапуска от имени администратора для журнала `Безопасность`.
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+## Сборка и запуск
+~~~bash
+npm install
+npm run tauri dev
+~~~
+
+Релизная сборка:
+~~~bash
+npm run tauri build
+~~~
+
+Готовый бинарник появляется в `src-tauri/target/release/event-radar.exe`.
+
+## Ограничения
+- Для чтения журнала `Безопасность` требуются права администратора.
+- Проект ориентирован на Windows (x64).
